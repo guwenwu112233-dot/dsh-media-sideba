@@ -372,6 +372,8 @@ test('原生格式的令牌响应 mode = native', async () => {
   const body = JSON.parse(r.body.toString())
   assert.equal(body.mode, 'native')
   assert.equal(body.contentType, 'audio/wav')
+  // 客户端靠 size 判断能否整段取成 Blob（桌面版转发会丢 content-length，只有这里能拿到真实大小）。
+  assert.equal(body.size, WAV_SIZE)
 })
 
 test('转码支持不影响原生格式的 Range', async () => {

@@ -63,6 +63,17 @@ window.__ModuleLoader__.load({
     const AUDIO_TRANSCODE_EXT = new Set(['wma'])
 
     /**
+     * 桌面版兼容：原生媒体不超过这个大小就先整段取回、做成 Blob URL 再交给 <audio>/<video>。
+     *
+     * 为什么需要：DSH Desktop 把页面放在 dsh-app://app 下，音频请求经主进程 forwardWebRequest
+     * 转发时丢掉了 content-length。Chromium 拿不到总长，就把媒体当成未知长度的流：时长只能估
+     * （例如 60 秒的 wav 显示 0:59），原生进度条也就拖不动。Blob 是内存里的一份完整数据，
+     * 浏览器自己知道边界，拖动进度永远可用。代价是载入期间要等整段取完才能出声。
+     * 超过上限的文件仍走原来的直连流式（能播，但可能不能拖动）；转码流也保持直连。
+     */
+    const BLOB_LIMIT_BYTES = 512 * 1024 * 1024
+
+    /**
      * 取小写扩展名（不含点）。
      *
      * @param {string} value - 路径或文件名
@@ -244,7 +255,7 @@ window.__ModuleLoader__.load({
      * @returns {{status: 'idle'|'loading'|'ready'|'error', src: string, path: string, mode: 'native'|'transcode', error: string}} 状态
      */
     function useMediaSource(path, sessionId) {
-      const idle = { status: 'idle', src: '', path: '', mode: 'native', error: '' }
+      const idle = { status: 'idle', src: '', path: '', mode: 'native', size: 0, contentType: '', error: '' }
       const [state, setState] = React.useState(idle)
       React.useEffect(() => {
         if (!path) {
@@ -252,7 +263,7 @@ window.__ModuleLoader__.load({
           return
         }
         let active = true
-        setState({ status: 'loading', src: '', path: '', mode: 'native', error: '' })
+        setState({ status: 'loading', src: '', path: '', mode: 'native', size: 0, contentType: '', error: '' })
         fetch(`${TOKEN_API}?${mediaQuery(path, sessionId)}`, { credentials: 'same-origin' })
           .then(async (response) => {
             const body = await response.json().catch(() => undefined)
@@ -260,7 +271,7 @@ window.__ModuleLoader__.load({
             if (response.ok !== true || body?.ok !== true || typeof body.token !== 'string' || typeof body.path !== 'string') {
               const code = body?.code ?? `http-${response.status}`
               const extra = body?.reason !== undefined ? `（${body.reason}）` : ''
-              setState({ status: 'error', src: '', path: '', mode: 'native', error: `宿主拒绝了这次读取：${code}${extra}` })
+              setState({ status: 'error', src: '', path: '', mode: 'native', size: 0, contentType: '', error: `宿主拒绝了这次读取：${code}${extra}` })
               return
             }
             setState({
@@ -268,16 +279,81 @@ window.__ModuleLoader__.load({
               src: rawUrl(body.path, body.token),
               path: body.path,
               mode: body.mode === 'transcode' ? 'transcode' : 'native',
+              size: typeof body.size === 'number' && Number.isFinite(body.size) ? body.size : 0,
+              contentType: typeof body.contentType === 'string' ? body.contentType : '',
               error: '',
             })
           })
           .catch((cause) => {
             if (!active) return
-            setState({ status: 'error', src: '', path: '', mode: 'native', error: `取令牌失败：${String(cause?.message ?? cause)}` })
+            setState({ status: 'error', src: '', path: '', mode: 'native', size: 0, contentType: '', error: `取令牌失败：${String(cause?.message ?? cause)}` })
           })
         return () => { active = false }
       }, [path, sessionId])
       return state
+    }
+
+    /**
+     * 桌面版兼容：原生媒体（且在大小上限内）先整段取回、做成 Blob URL，换来可用的拖动进度。
+     *
+     * @param {object} source - useMediaSource 返回的状态
+     * @returns {{status: 'idle'|'loading'|'ready'|'error', url: string, percent: number, error: string}} 载入状态
+     */
+    function useBlobSource(source) {
+      const idle = { status: 'idle', url: '', percent: 0, error: '' }
+      const [blob, setBlob] = React.useState(idle)
+      // 宿主没回 size（旧版宿主）时按可接受处理：宁可整段载入，也要能拖。
+      const eligible = source.status === 'ready' && source.mode === 'native'
+        && (source.size <= 0 || source.size <= BLOB_LIMIT_BYTES)
+      React.useEffect(() => {
+        if (!eligible) {
+          setBlob(idle)
+          return undefined
+        }
+        let active = true
+        let objectUrl = ''
+        const controller = new AbortController()
+        setBlob({ status: 'loading', url: '', percent: 0, error: '' })
+        const load = async () => {
+          const response = await fetch(source.src, { credentials: 'same-origin', signal: controller.signal })
+          if (response.ok !== true) throw new Error(`HTTP ${response.status}`)
+          const type = source.contentType || 'application/octet-stream'
+          const total = source.size
+          let bytes
+          if (response.body && typeof response.body.getReader === 'function') {
+            const reader = response.body.getReader()
+            const chunks = []
+            let received = 0
+            for (;;) {
+              const step = await reader.read()
+              if (step.done) break
+              chunks.push(step.value)
+              received += step.value.length
+              if (active) {
+                const percent = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0
+                setBlob({ status: 'loading', url: '', percent, error: '' })
+              }
+            }
+            if (!active) return
+            bytes = new Blob(chunks, { type })
+          } else {
+            const buffer = await response.arrayBuffer()
+            if (!active) return
+            bytes = new Blob([buffer], { type })
+          }
+          objectUrl = URL.createObjectURL(bytes)
+          setBlob({ status: 'ready', url: objectUrl, percent: 100, error: '' })
+        }
+        load().catch((cause) => {
+          if (active) setBlob({ status: 'error', url: '', percent: 0, error: `载入失败：${String(cause?.message ?? cause)}` })
+        })
+        return () => {
+          active = false
+          controller.abort()
+          if (objectUrl) URL.revokeObjectURL(objectUrl)
+        }
+      }, [eligible, source.src, source.size, source.contentType])
+      return blob
     }
 
     /**
@@ -288,10 +364,26 @@ window.__ModuleLoader__.load({
      */
     function SignedPlayer({ path, sessionId, onError }) {
       const source = useMediaSource(path, sessionId)
+      const blob = useBlobSource(source)
       if (source.status === 'error') return h('div', { style: S.error }, source.error)
       if (source.status !== 'ready') return h('div', { style: S.muted }, '准备中…')
       const kind = kindOf(source.path)
       if (kind === null) return h('div', { style: S.error }, `不支持的扩展名：${source.path}`)
+      // 桌面版兼容：原生媒体走 Blob（完整数据在内存里，拖动进度可靠）；转码或超限的仍走直连流式。
+      if (source.mode === 'native' && (source.size <= 0 || source.size <= BLOB_LIMIT_BYTES)) {
+        if (blob.status === 'error') return h('div', { style: S.error }, blob.error)
+        if (blob.status !== 'ready') {
+          return h('div', { style: S.muted }, `正在载入${kind === 'audio' ? '音频' : '媒体'}… ${blob.percent}%`)
+        }
+        return h(kind === 'audio' ? 'audio' : 'video', {
+          src: blob.url,
+          controls: true,
+          autoPlay: true,
+          preload: 'auto',
+          style: kind === 'audio' ? undefined : S.media,
+          onError,
+        })
+      }
       const element = h(kind === 'audio' ? 'audio' : 'video', {
         src: source.src,
         controls: true,

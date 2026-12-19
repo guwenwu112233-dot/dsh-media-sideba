@@ -102,7 +102,7 @@ DSH 右侧栏的**媒体播放器** tab：在侧栏里就地播放本地音频�
 
 ### 令牌
 
-- **签发**：`GET /dsh-media/api/token?path=<...>[&sessionId=<...>]` → `{ ok, path, contentType, token }`。
+- **签发**：`GET /dsh-media/api/token?path=<...>[&sessionId=<...>]` → `{ ok, path, size, contentType, mode, token }`。
   它同样受回环、围栏、白名单约束，只认 `GET`；**不回字节**，只发令牌。
 - **绑定**：令牌绑的是 `realpathSync` 之后的目标，所以同一个文件的绝对写法、相对写法（经会话）、
   符号链接、大小写差异都得到**同一个令牌**；换了文件则必然不同。
@@ -183,6 +183,11 @@ dsh plugin --profile web add /path/to/dsh-media-sidebar
 - 不做播放列表。
 - **解码取决于浏览器，转码取决于 ffmpeg**：原生格式（`flac`/`opus`/`mov` 等）在部分环境可能不被解码；
   转码格式（`mkv/avi/flv/wmv/wma`）**必须**有 ffmpeg + libx264，且**不支持拖动进度**（见上方「转码」）。
+- **DSH Desktop 下原生媒体先整段取回**：桌面版把页面放在 `dsh-app://app` 下，主进程的
+  `forwardWebRequest` 转发响应时会去掉 `content-length`，Chromium 因此把媒体当成未知长度的流，
+  原生进度条拖不动（时长也会估成 `0:59` 这类近似值）。所以原生媒体在 **≤ 512 MB** 时先整段取回、
+  做成 Blob URL 再播放 —— 拖动进度可靠，代价是取完才能出声（载入时显示百分比）。
+  超过 512 MB 的文件与转码流仍走直连流式，可能不能拖动。Web 版不受这个问题影响。
 - **改代码后的加载时机（重要）**：宿主半边只在**进程启动**时装载，改 `src/host/` 必须
   **重启 DSH Desktop**；而客户端半边可以在**刷新页面**时被重新下发。
   所以"刷新了页面但没重启"会出现**新客户端 + 旧宿主**的错配 —— 典型症状是客户端报

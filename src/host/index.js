@@ -623,9 +623,17 @@ export function apply(ctx) {
       }
 
       if (isToken) {
+        // 桌面版兼容：客户端需要文件大小来判断能否整段取成 Blob（桌面转发会丢 content-length）并显示载入进度。
+        let fileSize = 0
+        try {
+          fileSize = statSync(canonical).size
+        } catch {
+          fileSize = 0
+        }
         sendJson(res, 200, {
           ok: true,
           path: canonical,
+          size: fileSize,
           contentType: kind.mime,
           mode: kind.transcode ? 'transcode' : 'native',
           token: tokenFor(secret, canonical),
